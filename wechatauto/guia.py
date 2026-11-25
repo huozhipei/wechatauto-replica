@@ -2172,7 +2172,8 @@ class WeChatGUI:
                         return WxResponse.success(f'消息已发送并确认：{text}', data={'content': text})
                     return WxResponse.failure(
                         '消息已操作发送，但数据库未确认（等了 %gs）'
-                        % WxParam.DB_VERIFY_TIMEOUT, data={'content': text})
+                        % WxParam.DB_VERIFY_TIMEOUT,
+                        data={'content': text, 'submitted': True})
         if kind == 'chat':
             return WxResponse.failure('独立聊天窗口 UIA 发送失败，未尝试坐标回退',
                                       data={'content': text})
@@ -2216,7 +2217,8 @@ class WeChatGUI:
                 return WxResponse.success(f'消息已发送并确认：{text}', data={'content': text})
             return WxResponse.failure(
                 '消息已操作发送，但数据库未确认（等了 %gs）'
-                % WxParam.DB_VERIFY_TIMEOUT, data={'content': text})
+                % WxParam.DB_VERIFY_TIMEOUT,
+                data={'content': text, 'submitted': True})
         return WxResponse.failure('发送失败：多次重试未完成（最后一次卡在：%s%s）'
                                   % (stuck,
                                      '' if uia is not None
@@ -2353,6 +2355,9 @@ class WeChatGUI:
             return False
         try:
             db = self._get_db()
+            self_username = db.get_self_info().get('username')
+            if not self_username:
+                return False
             marked = (after or {}).get('username')
             names = [marked] if marked else self._verify_usernames(who)
             for uname in names:
@@ -2363,7 +2368,7 @@ class WeChatGUI:
                             continue   # 比水位旧的一定不是这次发的
                         if (seq, int(m.get('local_id') or 0)) in after['ids']:
                             continue
-                    if m.get('sender_id') != 2:
+                    if m.get('sender_username') != self_username:
                         continue
                     content = m.get('content') or ''
                     if content == text if mode == 'exact' else text in content:

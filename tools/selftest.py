@@ -230,9 +230,9 @@ def t_verify() -> None:
     """
     from wechatauto.guia import WeChatGUI
 
-    def row(content, seq, lid=1, sender=2):
+    def row(content, seq, lid=1, sender=2, sender_username="wxid_target"):
         return {"content": content, "sort_seq": seq, "local_id": lid,
-                "sender_id": sender, "type": "文本"}
+                "sender_id": sender, "sender_username": sender_username, "type": "文本"}
 
     class FakeDB:
         uname = "wxid_target"
@@ -269,11 +269,15 @@ def t_verify() -> None:
     check("同一正文在 contains 口径下会误判成功",
           v._verify_sent("wechatauto 部署自检 OK", "目标会话",
                          mode="contains") is True)
+    check("rowid 变化时按 sender username 确认",
+          VStub([row("分片发送者确认", 101, sender=4)])._verify_sent(
+              "分片发送者确认", "目标会话") is True)
     check("逐字相等才算成功",
           v._verify_sent("校准wechatauto 部署自检 OK", "目标会话") is True)
     check("空正文直接判不通过", v._verify_sent("", "目标会话") is False)
     check("对方发的同样文字不算自己发出",
-          VStub([row("重复一句话", 100, 1, sender=1)])._verify_sent(
+          VStub([row("重复一句话", 100, 1, sender=1,
+                     sender_username="wxid_other")])._verify_sent(
               "重复一句话", "目标会话") is False)
 
     print("[verify] 发送前水位")
@@ -385,6 +389,52 @@ def t_verify() -> None:
 # ----------------------------------------------------------------------
 # 6. 拟人节奏（纯离线：时间被接管，不碰微信）
 # ----------------------------------------------------------------------
+def t_wal() -> None:
+    import shutil
+    import sqlite3
+    import struct
+    import tempfile
+    import wechatauto.db as dbmod
+
+    merger = object.__new__(dbmod.WeChatDB)
+    real_decrypt_page = dbmod._decrypt_page
+    dbmod._decrypt_page = lambda _key, page, _pgno: page
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            main = os.path.join(td, "main.db")
+            conn = sqlite3.connect(main)
+            conn.execute("CREATE TABLE sample (value TEXT)")
+            conn.execute("INSERT INTO sample VALUES ('committed')")
+            conn.commit()
+            conn.close()
+
+            with open(main, "rb") as f:
+                f.seek(dbmod.PAGE_SZ)
+                page2 = f.read(dbmod.PAGE_SZ)
+            salt = b"12345678"
+            wal_header = bytearray(merger.WAL_HEADER_SZ)
+            wal_header[16:24] = salt
+            committed = struct.pack(">II", 2, 2) + salt + b"\0" * 8 + page2
+            uncommitted = struct.pack(">II", 2, 0) + salt + b"\0" * 8 + b"\0" * dbmod.PAGE_SZ
+            wal = os.path.join(td, "main.db-wal")
+            with open(wal, "wb") as f:
+                f.write(wal_header + committed + uncommitted)
+
+            merged = os.path.join(td, "merged.db")
+            shutil.copyfile(main, merged)
+            applied = merger._merge_wal(merged, wal, b"", 0)
+            check("WAL merge stops at last committed frame", applied == 1 and merger._check_merged(merged), str(applied))
+
+            stale = os.path.join(td, "stale.db")
+            shutil.copyfile(main, stale)
+            stale_wal = os.path.join(td, "stale.db-wal")
+            with open(stale_wal, "wb") as f:
+                f.write(wal_header + struct.pack(">II", 2, 2) + b"87654321" + b"\0" * 8 + b"\0" * dbmod.PAGE_SZ)
+            skipped = merger._merge_wal(stale, stale_wal, b"", 0)
+            check("WAL merge leaves database unchanged when frame salt is stale", skipped == 0 and merger._check_merged(stale), str(skipped))
+    finally:
+        dbmod._decrypt_page = real_decrypt_page
+
 def t_rhythm() -> None:
     """``wechatauto.rhythm``：抖动只加长、落点随机不越界、写动作按盘上状态节流。"""
     import json
@@ -3953,7 +4003,7 @@ def t_remark() -> None:
           "import uiautomation" not in src)
 
 
-TESTS = {"layout": t_layout, "verify": t_verify, "rhythm": t_rhythm,
+TESTS = {"layout": t_layout, "verify": t_verify, "wal": t_wal, "rhythm": t_rhythm,
          "gate": t_gate, "click": t_click, "listen": t_listen, "moment": t_moment,
          "sender": t_sender, "voice": t_voice, "tree": t_tree, "image": t_image,
          "keys": t_keys, "sessions": t_sessions, "messages": t_messages,

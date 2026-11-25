@@ -43,7 +43,7 @@ from wechatauto.logger import wxlog
 
 PAGE_SZ = 4096
 RESERVE_SZ = 80  # IV(16) + HMAC(64)
-STAMP_VERSION = 3  # v3: stamp 内 mtime 改用 %r 完整精度（%f 只留 6 位小数，与 Windows 7 位小数比较恒不等→每秒重建缓存→磁盘 50MB/s 读+写）
+STAMP_VERSION = 5  # v5: 只合并当前 salt 世代中已提交的 WAL 帧
 CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
 CONFIG_XOR_MASK = bytes.fromhex(
     "d2c7442458020000004889442450488b"
@@ -1555,48 +1555,130 @@ class WeChatDB:
             # 微信 checkpoint 会**就地改写主库页**：单次读取可能读到“撕裂”状态
             # （页头与内容来自不同时刻）→ quick_check 会失败。故解密后必须校验，
             # 失败就重读（每次重读都是一次新的快照）。
+            def _file_state(path):
+                if not path:
+                    return None
+                try:
+                    stat = os.stat(path)
+                    return (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns,
+                            getattr(stat, "st_ino", 0), stat.st_mtime)
+                except OSError:
+                    return None
+
+            def _source_state():
+                return (_file_state(src), _file_state(self._wal_path(rel)))
+
             best = None
+            last_main = None
+            wal_snapshot = None
+            stable_snapshot = False
+            snapshot_files = []
             for attempt in range(1, 5):
-                self._decrypt_file(src, tmp, key)
-                if self._check_merged(tmp):
-                    best = tmp
+                before = _source_state()
+                candidate = "%s.%d.tmp" % (tmp, attempt)
+                candidate_wal = candidate + ".source-wal"
+                snapshot_files.extend((candidate, candidate_wal))
+                self._decrypt_file(src, candidate, key)
+                if not self._check_merged(candidate):
+                    wxlog.debug('Decrypted main snapshot failed validation (attempt %d/4): %s' % (attempt, rel))
+                    time.sleep(0.35)
+                    continue
+
+                last_main = candidate
+                current_wal = self._wal_path(rel)
+                try:
+                    if current_wal:
+                        shutil.copyfile(current_wal, candidate_wal)
+                    after = _source_state()
+                except OSError as exc:
+                    wxlog.debug('WAL snapshot copy failed (attempt %d/4): %r' % (attempt, exc))
+                    time.sleep(0.35)
+                    continue
+
+                if before == after:
+                    best = candidate
+                    wal_snapshot = candidate_wal if current_wal else None
+                    stable_snapshot = True
+                    src_state = after[0]
+                    src_mtime, src_size = src_state[4], src_state[0]
+                    wal_path = current_wal
+                    if after[1] is not None:
+                        wal_state = after[1]
+                        wal_mtime, wal_size = wal_state[4], wal_state[0]
+                    else:
+                        wal_mtime, wal_size = 0.0, 0
                     break
-                wxlog.debug('主库解密快照校验失败（第 %d/4 次）: %s' % (attempt, rel))
-                time.sleep(0.35)
+
+                wxlog.debug('Database or WAL changed during snapshot (attempt %d/4): %s' % (attempt, rel))
+                time.sleep(0.1)
+
             if best is None:
                 if os.path.exists(dst) and self._check_merged(dst):
-                    wxlog.warning('主库持续处于撕裂状态，改用上一份可用副本（可能略旧）: %s'
-                                  % rel)
+                    wxlog.warning('Database changed during snapshot retries; reusing the previous valid cache (possibly stale): %s' % rel)
                     build = False
+                elif last_main is not None:
+                    best = last_main
+                    current = os.stat(src)
+                    src_mtime, src_size = current.st_mtime, current.st_size
+                    wal_path = self._wal_path(rel)
+                    if wal_path:
+                        current = os.stat(wal_path)
+                        wal_mtime, wal_size = current.st_mtime, current.st_size
+                    else:
+                        wal_mtime, wal_size = 0.0, 0
                 else:
-                    raise RuntimeError("数据库解密结果校验失败(微信正在 checkpoint): %s" % rel)
+                    raise RuntimeError("Database snapshot validation failed while WeChat was checkpointing: %s" % rel)
+
             if build:
                 best_applied = 0
                 if wal_path and wal_size > self.WAL_HEADER_SZ:
-                    merged = tmp + ".wal"
+                    merged = best + ".wal"
+                    snapshot_files.append(merged)
                     ok_wal = False
-                    for attempt in (1, 3):
+                    if stable_snapshot and wal_snapshot:
                         try:
                             shutil.copyfile(best, merged)
-                            got = self._merge_wal(merged, wal_path, key, 0)
+                            got = self._merge_wal(merged, wal_snapshot, key, 0)
                             if self._check_merged(merged):
                                 os.replace(merged, best)
                                 best_applied, ok_wal = got, True
-                                break
                         except Exception as exc:
-                            wxlog.debug('WAL 合并第 %d 次失败：%r' % (attempt, exc))
-                        time.sleep(0.3)
+                            wxlog.debug('WAL merge exception: %r' % exc)
                     if not ok_wal:
-                        best_applied = -1          # 标记：本轮未合并 WAL
-                        wxlog.warning('WAL 合并失败（微信持续写入），改用仅主库快照'
-                                      '（可能缺少最近消息）: %s' % rel)
-                os.replace(best, dst)
-                applied = best_applied
-                os.makedirs(os.path.dirname(stamp), exist_ok=True)
-                with open(stamp, "w") as f:
-                    f.write("%d,%r,%d,%r,%d,%d"
-                            % (STAMP_VERSION, src_mtime, src_size, wal_mtime, wal_size, applied))
+                        best_applied = -1
+                        self._warn_once(('wal-merge', rel), 'Could not merge stable WAL snapshot; retaining main database snapshot: %s' % rel)
+                elif not stable_snapshot:
+                    best_applied = -1
+                committed = False
+                for replace_attempt in range(10):
+                    try:
+                        os.replace(best, dst)
+                        committed = True
+                        break
+                    except PermissionError:
+                        if replace_attempt < 9:
+                            time.sleep(0.1)
+                            continue
+                        if os.path.exists(dst) and self._check_merged(dst):
+                            self._warn_once(("cache-busy", rel), "Decrypted cache is in use; keeping its previous valid snapshot: %s" % rel)
+                            break
+                        raise
+                if committed:
+                    applied = best_applied
+                    if stable_snapshot and best_applied >= 0:
+                        os.makedirs(os.path.dirname(stamp), exist_ok=True)
+                        with open(stamp, "w") as f:
+                            f.write("%d,%r,%d,%r,%d,%d"
+                                    % (STAMP_VERSION, src_mtime, src_size, wal_mtime, wal_size, applied))
+                elif not (os.path.exists(dst) and self._check_merged(dst)):
+                    raise RuntimeError("Could not publish or reuse a valid decrypted cache: %s" % rel)
             build = False
+        for snapshot_file in locals().get("snapshot_files", []):
+            try:
+                if os.path.exists(snapshot_file):
+                    os.remove(snapshot_file)
+            except OSError:
+                pass
         conn = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         conn.text_factory = _sqlite_text_factory
@@ -1636,31 +1718,43 @@ class WeChatDB:
         清零写游标），旧世代帧若被合并会用过期页覆盖新数据，造成库损坏。
         """
         if not os.path.exists(dst):
-            return 0
-        out = open(dst, "r+b")
-        try:
-            db_pages = (os.path.getsize(dst) + 4095) // PAGE_SZ
-            max_pgno = 0
-            last = from_frame
-            with open(wal_path, "rb") as wal:
-                wal_hdr = wal.read(self.WAL_HEADER_SZ)
-                wal_salt = wal_hdr[16:24]
-                wal_size = os.path.getsize(wal_path)
-                n = (wal_size - self.WAL_HEADER_SZ) // self.WAL_FRAME_SZ
-                for i in range(from_frame, n):
+            return from_frame
+        last_commit = from_frame
+        commit_pages = 0
+        with open(wal_path, "rb") as wal:
+            wal_hdr = wal.read(self.WAL_HEADER_SZ)
+            if len(wal_hdr) != self.WAL_HEADER_SZ:
+                return from_frame
+            wal_salt = wal_hdr[16:24]
+            wal_size = os.fstat(wal.fileno()).st_size
+            n = max(0, (wal_size - self.WAL_HEADER_SZ) // self.WAL_FRAME_SZ)
+            for i in range(n):
+                wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
+                hdr = wal.read(24)
+                if len(hdr) != 24 or hdr[8:16] != wal_salt:
+                    continue
+                pages_after_commit = struct.unpack(">I", hdr[4:8])[0]
+                if pages_after_commit:
+                    last_commit = i + 1
+                    commit_pages = pages_after_commit
+            if last_commit <= from_frame or not commit_pages:
+                return from_frame
+
+            applied = 0
+            with open(dst, "r+b") as out:
+                for i in range(from_frame, last_commit):
                     wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
                     hdr = wal.read(24)
                     page = wal.read(PAGE_SZ)
-                    if len(page) < PAGE_SZ:
+                    if len(hdr) != 24 or len(page) != PAGE_SZ:
                         break
-                    pgno = struct.unpack(">I", hdr[:4])[0]
-                    last = i + 1
                     if hdr[8:16] != wal_salt:
+                        continue
+                    pgno = struct.unpack(">I", hdr[:4])[0]
+                    if not pgno or pgno > commit_pages:
                         continue
                     pt = _decrypt_page(key, page, pgno)
                     if pgno == 1:
-                        # 明文头模式（48B key）页 1 解密后保留明文头，
-                        # 头部 magic 可能不是标准 SQLite；用版本字节兜底校验。
                         if len(key) == 48:
                             if len(pt) < PAGE_SZ or pt[16:18] != b"\x01\x01":
                                 continue
@@ -1670,22 +1764,17 @@ class WeChatDB:
                         continue
                     out.seek((pgno - 1) * PAGE_SZ)
                     out.write(pt)
-                    max_pgno = max(max_pgno, pgno)
-            out.flush()
-            db_pages = (os.path.getsize(dst) + 4095) // PAGE_SZ
-            out.seek(0)
-            page1 = out.read(PAGE_SZ)
-            hdr_pages = struct.unpack(">I", page1[28:32])[0]
-            new_pages = max(hdr_pages, max_pgno, db_pages)
-            if new_pages != hdr_pages:
-                page1 = page1[:28] + struct.pack(">I", new_pages) + page1[32:]
+                    applied += 1
+                if not applied:
+                    return from_frame
+                out.truncate(commit_pages * PAGE_SZ)
+                out.seek(0)
+                page1 = out.read(PAGE_SZ)
+                page1 = page1[:28] + struct.pack(">I", commit_pages) + page1[32:]
                 out.seek(0)
                 out.write(page1)
-            out.flush()
-        finally:
-            out.close()
-        return last
-
+                out.flush()
+        return last_commit
     def _decrypt_file(self, src: str, dst: str, key: bytes) -> None:
         size = os.path.getsize(src)
         pages = size // PAGE_SZ + (1 if size % PAGE_SZ else 0)
