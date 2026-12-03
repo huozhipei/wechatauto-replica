@@ -1,4 +1,4 @@
-﻿"""把微信本地数据库监听转换为面向网页的 JSON Lines 事件流。"""
+"""把微信本地数据库监听转换为面向网页的 JSON Lines 事件流。"""
 from __future__ import annotations
 
 import json
@@ -13,6 +13,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from wechatauto.db import Listener, WeChatDB
+from wechat_status import require_wechat
 
 
 def emit(kind: str, payload: Any) -> None:
@@ -85,10 +86,15 @@ def main() -> None:
         pass
 
     try:
+        state = require_wechat()
+        if os.environ.get("WECHAT_SESSION") and state["session"] != os.environ["WECHAT_SESSION"]:
+            raise RuntimeError("微信登录会话已变化，正在重新连接。")
         db = WeChatDB(
             db_dir=os.environ.get("WECHAT_DB_DIR") or None,
             account=os.environ.get("WECHAT_ACCOUNT") or None,
         )
+        if db.account != state["account"]:
+            raise RuntimeError("数据库账号与当前微信登录账号不一致。")
         self_info = db.get_self_info()
         self_username = self_info.get("username") or db.wxid
         self_display = self_info.get("remark") or self_info.get("nick_name") or "我"

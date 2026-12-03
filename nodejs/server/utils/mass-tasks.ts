@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { resolve } from 'node:path'
 import { existsSync } from 'node:fs'
 import { getBridgeState } from './bridge'
+import { requireWeChat } from './wechat-status'
 
 export type RecipientState = 'pending' | 'running' | 'sent' | 'failed'
 export type Recipient = { username: string; name: string; status: RecipientState; updatedAt?: string; error?: string; uncertain?: boolean }
@@ -57,12 +58,22 @@ export async function listTasks() { return (await load()).map((task) => structur
 export async function getTask(id: string) { return (await load()).find((task) => task.id === id) }
 
 function targetDirectory() {
-  const directory = new Map(Object.entries(scheduler().contactDirectory))
-  for (const contact of getBridgeState().contacts || []) directory.set(contact.username, contact.name || contact.username)
+  const directory = new Map(
+    Object.entries(scheduler().contactDirectory).filter(([username]) => isIndividualContact(username)),
+  )
+  for (const contact of getBridgeState().contacts || []) {
+    if (!isIndividualContact(contact.username)) continue
+    directory.set(contact.username, contact.name || contact.username)
+  }
   return directory
 }
 
+function isIndividualContact(username: string) {
+  return Boolean(username) && !username.endsWith('@chatroom')
+}
+
 export async function listContacts() {
+  await requireWeChat()
   const root = resolve(process.cwd(), '..')
   const python = process.env.WECHAT_PYTHON || (existsSync(resolve(root, '.venv', 'Scripts', 'python.exe')) ? resolve(root, '.venv', 'Scripts', 'python.exe') : 'python')
   const script = resolve(process.cwd(), 'scripts', 'list_mass_contacts.py')
@@ -74,11 +85,16 @@ export async function listContacts() {
     child.stderr.on('data', (chunk) => { stderr += String(chunk) })
     child.on('error', (error) => finish(() => rejectResult(error)))
     child.on('close', (code) => finish(() => {
-      if (code !== 0) return rejectResult(createError({ statusCode: 503, statusMessage: stderr.trim() || 'Could not read local WeChat contacts.' }))
+      if (code !== 0) {
+        let message = stderr.trim() || '无法读取微信通讯录。'
+        try { message = JSON.parse(stdout.trim()).error || message } catch { /* 保留进程错误 */ }
+        return rejectResult(createError({ statusCode: 503, message }))
+      }
       try {
         const contacts = JSON.parse(stdout.trim()) as Array<{ username: string; name: string }>
-        scheduler().contactDirectory = Object.fromEntries(contacts.map((contact) => [contact.username, contact.name]))
-        resolveResult(contacts)
+        const individualContacts = contacts.filter((contact) => isIndividualContact(contact.username))
+        scheduler().contactDirectory = Object.fromEntries(individualContacts.map((contact) => [contact.username, contact.name]))
+        resolveResult(individualContacts)
       } catch { rejectResult(createError({ statusCode: 500, statusMessage: 'Contact reader returned invalid data.' })) }
     }))
     const timeout = setTimeout(() => { child.kill(); finish(() => rejectResult(createError({ statusCode: 504, statusMessage: 'Reading contacts timed out.' }))) }, 30_000)
@@ -90,7 +106,7 @@ export function normalizeTargets(usernames: unknown) {
   if (!Array.isArray(usernames) || !usernames.length) throw createError({ statusCode: 400, statusMessage: 'Select at least one contact.' })
   const directory = targetDirectory()
   const unique = [...new Set(usernames.map((value) => String(value).trim()).filter(Boolean))]
-  if (!unique.length || unique.some((username) => !directory.has(username))) throw createError({ statusCode: 400, statusMessage: 'A selected contact is not available in the local WeChat contact list.' })
+  if (!unique.length || unique.some((username) => !isIndividualContact(username) || !directory.has(username))) throw createError({ statusCode: 400, statusMessage: 'A selected contact is not available in the local WeChat contact list.' })
   return unique.map((username) => ({ username, name: directory.get(username)!, status: 'pending' as const }))
 }
 
@@ -159,7 +175,11 @@ export async function startTask(id: string) {
   const task = await getTask(id)
   if (!task) throw createError({ statusCode: 404, statusMessage: 'Task not found.' })
   if (task.status === 'running' || task.status === 'scheduled' || scheduler().activeTaskId === id) throw createError({ statusCode: 409, statusMessage: 'Task is already active.' })
+  if (task.recipients.some((recipient) => !isIndividualContact(recipient.username))) {
+    throw createError({ statusCode: 409, statusMessage: 'This task contains a group chat. Edit it and select individual contacts before starting.' })
+  }
   if (!task.recipients.some((recipient) => recipient.status === 'pending' || recipient.status === 'failed')) throw createError({ statusCode: 409, statusMessage: 'Task has no recipients left to run.' })
+  await requireWeChat()
   task.recipients = task.recipients.map((recipient) => recipient.status === 'failed' ? { ...recipient, status: 'pending', error: undefined, uncertain: undefined } : recipient)
   task.status = 'scheduled'; task.error = undefined; task.updatedAt = new Date().toISOString()
   await persist()
@@ -177,13 +197,13 @@ export async function pauseTask(id: string) {
 }
 
 function sendTo(username: string, content: string) {
-  return new Promise<{ ok: boolean; uncertain?: boolean; error?: string }>((resolveResult) => {
+  return new Promise<{ ok: boolean; uncertain?: boolean; unavailable?: boolean; error?: string }>((resolveResult) => {
     const root = resolve(process.cwd(), '..')
     const python = process.env.WECHAT_PYTHON || (existsSync(resolve(root, '.venv', 'Scripts', 'python.exe')) ? resolve(root, '.venv', 'Scripts', 'python.exe') : 'python')
     const script = resolve(process.cwd(), 'scripts', 'send_task_message.py')
     const child = spawn(python, [script], { cwd: root, env: { ...process.env }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
     let stdout = ''; let stderr = ''; let settled = false
-    const finish = (result: { ok: boolean; uncertain?: boolean; error?: string }) => { if (settled) return; settled = true; resolveResult(result) }
+    const finish = (result: { ok: boolean; uncertain?: boolean; unavailable?: boolean; error?: string }) => { if (settled) return; settled = true; resolveResult(result) }
     child.stdout.on('data', (chunk) => { stdout += String(chunk) })
     child.stderr.on('data', (chunk) => { stderr += String(chunk) })
     child.on('error', (error) => finish({ ok: false, error: error.message }))
@@ -191,7 +211,7 @@ function sendTo(username: string, content: string) {
       try {
         const result = JSON.parse(stdout.trim())
         const ok = code === 0 && result.ok
-        finish({ ok, uncertain: !ok && Boolean(result.uncertain), error: ok ? undefined : result.error || stderr.trim() || undefined })
+        finish({ ok, unavailable: Boolean(result.unavailable), uncertain: !ok && Boolean(result.uncertain), error: ok ? undefined : result.error || stderr.trim() || undefined })
       } catch { finish({ ok: false, error: stderr.trim() || `Send helper exited with code ${code}.` }) }
     })
     child.stdin.end(JSON.stringify({ username, content }))
@@ -227,9 +247,22 @@ async function runTask(taskId: string) {
       if (!fresh || fresh.status !== 'running') break
       if (recipient.status !== 'pending') continue
       if (!await waitForSendInterval(task)) break
+      try { await requireWeChat() }
+      catch (error: any) {
+        task.status = 'paused'; task.error = error.message; task.updatedAt = new Date().toISOString()
+        await persist()
+        break
+      }
+      if (task.status !== 'running') break
       recipient.status = 'running'; recipient.updatedAt = new Date().toISOString(); await persist()
       const content = task.content.replaceAll('{{昵称}}', recipient.name)
       const result = await sendTo(recipient.username, content)
+      if (result.unavailable) {
+        recipient.status = 'pending'; recipient.updatedAt = new Date().toISOString()
+        task.status = 'paused'; task.error = result.error; task.updatedAt = recipient.updatedAt
+        await persist()
+        break
+      }
       recipient.status = result.ok ? 'sent' : 'failed'; recipient.error = result.error
       recipient.uncertain = result.uncertain || undefined
       recipient.updatedAt = new Date().toISOString(); task.updatedAt = recipient.updatedAt

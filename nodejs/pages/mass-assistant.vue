@@ -1,234 +1,948 @@
 <script setup lang="ts">
-type Recipient = { username: string; name: string; status: 'pending' | 'running' | 'sent' | 'failed'; error?: string; updatedAt?: string; uncertain?: boolean }
-type Task = { id: string; title: string; content: string; scheduledAt: string; intervalSeconds: number; status: string; createdAt: string; updatedAt: string; recipients: Recipient[]; error?: string }
+import { ElMessage, ElMessageBox } from 'element-plus'
+import type { DirectoryContact, MassTask } from '~/types/wechat'
+
+useHead({ title: '群发助手' })
+
+type TaskFilter = 'all' | 'active' | 'draft' | 'paused' | 'completed' | 'failed'
+type TaskSort = 'created_desc' | 'scheduled_desc' | 'updated_desc'
+
 const monitor = reactive(useMonitorStore())
-const tasks = ref<Task[]>([])
-const contactDirectory = ref<Array<{ username: string; name: string }>>([])
+const tasks = ref<MassTask[]>([])
+const contactDirectory = ref<DirectoryContact[]>([])
 const contactsLoading = ref(false)
+const contactsError = ref('')
 const loading = ref(true)
-const saving = ref(false)
+const refreshing = ref(false)
 const errorText = ref('')
+const busyTaskId = ref('')
+
 const query = ref('')
-const contactQuery = ref('')
+const statusFilter = ref<TaskFilter>('all')
+const sortBy = ref<TaskSort>('created_desc')
+const currentPage = ref(1)
+const pageSize = ref(10)
+
 const detailTaskId = ref('')
-const detailTask = computed(() => tasks.value.find((task) => task.id === detailTaskId.value) || null)
-function openTaskDetails(task: Task) { detailTaskId.value = task.id }
-const editingId = ref('')
-const modalOpen = ref(false)
-const form = reactive({ title: '', content: '', scheduledAt: '', intervalSeconds: 5 })
-const selectedUsernames = ref<string[]>([])
+const detailDialogOpen = ref(false)
+const formDialogOpen = ref(false)
+const editingTask = ref<MassTask | null>(null)
+
+let contactGeneration = 0
 let poller: ReturnType<typeof setInterval> | undefined
 
-const visibleContacts = computed(() => {
-  const value = contactQuery.value.trim().toLocaleLowerCase()
-  return contactDirectory.value.filter((item) => !value || `${item.name} ${item.username}`.toLocaleLowerCase().includes(value))
+const wechatLoggedIn = computed(() => monitor.wechat?.status === 'logged_in')
+const detailTask = computed(() => tasks.value.find((task) => task.id === detailTaskId.value) || null)
+
+const statusCounts = computed(() => {
+  const counts = { all: tasks.value.length, active: 0, draft: 0, paused: 0, completed: 0, failed: 0 }
+  for (const task of tasks.value) {
+    if (task.status === 'running' || task.status === 'scheduled') counts.active += 1
+    else if (task.status === 'draft') counts.draft += 1
+    else if (task.status === 'paused') counts.paused += 1
+    else if (task.status === 'completed') counts.completed += 1
+    else if (task.status === 'failed') counts.failed += 1
+  }
+  return counts
 })
-const selectedVisibleCount = computed(() => {
-  const selected = new Set(selectedUsernames.value)
-  return visibleContacts.value.filter((contact) => selected.has(contact.username)).length
+
+const filterTabs = computed<Array<{ value: TaskFilter; label: string; count: number }>>(() => [
+  { value: 'all', label: '全部', count: statusCounts.value.all },
+  { value: 'active', label: '待发/执行中', count: statusCounts.value.active },
+  { value: 'draft', label: '草稿', count: statusCounts.value.draft },
+  { value: 'paused', label: '已暂停', count: statusCounts.value.paused },
+  { value: 'completed', label: '已完成', count: statusCounts.value.completed },
+  { value: 'failed', label: '有失败', count: statusCounts.value.failed }
+])
+
+const filteredTasks = computed(() => {
+  const keyword = query.value.trim().toLocaleLowerCase()
+  const matched = tasks.value.filter((task) => {
+    if (statusFilter.value === 'active' && task.status !== 'scheduled' && task.status !== 'running') return false
+    if (statusFilter.value === 'draft' && task.status !== 'draft') return false
+    if (statusFilter.value === 'paused' && task.status !== 'paused') return false
+    if (statusFilter.value === 'completed' && task.status !== 'completed') return false
+    if (statusFilter.value === 'failed' && task.status !== 'failed') return false
+    if (!keyword) return true
+    return `${task.title} ${task.content}`.toLocaleLowerCase().includes(keyword)
+  })
+
+  return [...matched].sort((a, b) => {
+    if (sortBy.value === 'scheduled_desc') return b.scheduledAt.localeCompare(a.scheduledAt)
+    if (sortBy.value === 'updated_desc') return b.updatedAt.localeCompare(a.updatedAt)
+    return b.createdAt.localeCompare(a.createdAt)
+  })
 })
-const allVisibleSelected = computed(() => visibleContacts.value.length > 0 && selectedVisibleCount.value === visibleContacts.value.length)
-function toggleAllVisible() {
-  const visible = new Set(visibleContacts.value.map((contact) => contact.username))
-  selectedUsernames.value = allVisibleSelected.value
-    ? selectedUsernames.value.filter((username) => !visible.has(username))
-    : [...new Set([...selectedUsernames.value, ...visible])]
-}
-const visibleTasks = computed(() => {
-  const value = query.value.trim().toLocaleLowerCase()
-  return tasks.value.filter((task) => !value || `${task.title} ${task.content}`.toLocaleLowerCase().includes(value))
+
+const pagedTasks = computed(() => {
+  const start = (currentPage.value - 1) * pageSize.value
+  return filteredTasks.value.slice(start, start + pageSize.value)
 })
-async function refresh() {
-  try { tasks.value = await $fetch<Task[]>('/api/mass-tasks'); errorText.value = '' }
-  catch (error: any) { errorText.value = error.data?.statusMessage || error.message || 'Could not load tasks.' }
-  finally { loading.value = false }
+
+const hasActiveFilter = computed(() => Boolean(query.value.trim()) || statusFilter.value !== 'all')
+
+function progressPercent(task: MassTask) {
+  if (!task.recipients.length) return 0
+  return Math.round((getTaskCounts(task).sent / task.recipients.length) * 100)
 }
-async function loadContacts() {
-  contactsLoading.value = true
-  try { contactDirectory.value = await $fetch('/api/mass-contacts') }
-  catch (error: any) { errorText.value = error.data?.statusMessage || error.message || 'Could not read local contacts.' }
-  finally { contactsLoading.value = false }
+
+function canStartTask(task: MassTask) {
+  return task.status === 'draft' || task.status === 'paused' || task.status === 'failed'
 }
-function localDateTime(date: Date) {
-  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60000)
-  return local.toISOString().slice(0, 16)
+
+function canPauseTask(task: MassTask) {
+  return task.status === 'scheduled' || task.status === 'running'
 }
-function openCreate() {
-  editingId.value = ''; form.title = ''; form.content = ''; form.intervalSeconds = 5
-  form.scheduledAt = localDateTime(new Date(Date.now() + 10 * 60000))
-  selectedUsernames.value = []; contactQuery.value = ''; modalOpen.value = true
-}
-function openEdit(task: Task) {
-  editingId.value = task.id; form.title = task.title; form.content = task.content
-  form.scheduledAt = localDateTime(new Date(task.scheduledAt))
-  form.intervalSeconds = task.intervalSeconds ?? 5
-  selectedUsernames.value = task.recipients.map((item) => item.username)
-  contactQuery.value = ''; modalOpen.value = true
-}
-function toggleContact(username: string) {
-  selectedUsernames.value = selectedUsernames.value.includes(username)
-    ? selectedUsernames.value.filter((value) => value !== username)
-    : [...selectedUsernames.value, username]
-}
-async function saveTask() {
-  if (!form.title.trim() || !form.content.trim() || !form.scheduledAt || !selectedUsernames.value.length) return
-  saving.value = true; errorText.value = ''
+
+async function refresh(manual = false) {
+  if (manual) refreshing.value = true
   try {
-    const body = { ...form, scheduledAt: new Date(form.scheduledAt).toISOString(), usernames: selectedUsernames.value }
-    if (editingId.value) await $fetch(`/api/mass-tasks/${editingId.value}`, { method: 'PATCH', body })
-    else await $fetch('/api/mass-tasks', { method: 'POST', body })
-    modalOpen.value = false; await refresh()
-  } catch (error: any) { errorText.value = error.data?.statusMessage || error.message || 'Could not save task.' }
-  finally { saving.value = false }
+    tasks.value = await $fetch<MassTask[]>('/api/mass-tasks')
+    errorText.value = ''
+  } catch (error: any) {
+    errorText.value = extractErrorMessage(error, '无法加载群发任务列表')
+  } finally {
+    loading.value = false
+    if (manual) refreshing.value = false
+  }
 }
-async function startTask(task: Task) {
-  const when = new Date(task.scheduledAt).toLocaleString('zh-CN')
+
+async function loadContacts() {
+  const generation = ++contactGeneration
+  contactsLoading.value = true
+  contactsError.value = ''
+  try {
+    const contacts = await $fetch<DirectoryContact[]>('/api/mass-contacts')
+    if (generation === contactGeneration) {
+      contactDirectory.value = contacts
+    }
+  } catch (error: any) {
+    if (generation === contactGeneration) {
+      contactsError.value = extractErrorMessage(error, '无法读取本机微信通讯录')
+    }
+  } finally {
+    if (generation === contactGeneration) contactsLoading.value = false
+  }
+}
+
+function openCreate() {
+  editingTask.value = null
+  formDialogOpen.value = true
+  if (wechatLoggedIn.value && !contactDirectory.value.length && !contactsLoading.value) {
+    void loadContacts()
+  }
+}
+
+function openEdit(task: MassTask) {
+  detailDialogOpen.value = false
+  editingTask.value = task
+  formDialogOpen.value = true
+  if (wechatLoggedIn.value && !contactDirectory.value.length && !contactsLoading.value) {
+    void loadContacts()
+  }
+}
+
+function openTaskDetails(task: MassTask) {
+  detailTaskId.value = task.id
+  detailDialogOpen.value = true
+}
+
+function resetFilters() {
+  query.value = ''
+  statusFilter.value = 'all'
+}
+
+async function startTask(task: MassTask) {
+  const when = formatDateTime(task.scheduledAt)
   const uncertain = task.recipients.some((recipient) => recipient.uncertain)
-  const warning = uncertain ? '\n有收件人的发送结果尚未确认，继续可能造成重复发送。' : ''
-  if (!window.confirm(`启动「${task.title}」？共 ${task.recipients.length} 位联系人，计划时间：${when}。每位发送结束后间隔 ${task.intervalSeconds ?? 5} 秒，再发送下一位。${warning}`)) return
-  try { await $fetch(`/api/mass-tasks/${task.id}/start`, { method: 'POST' }); await refresh() }
-  catch (error: any) { errorText.value = error.data?.statusMessage || error.message || 'Could not start task.' }
+  const warning = uncertain ? '\n注意：有收件人的发送结果尚未确认，继续可能造成重复发送。' : ''
+  try {
+    await ElMessageBox.confirm(
+      `确认启动「${task.title}」？共 ${task.recipients.length} 位联系人，计划时间 ${when}，每位发送结束后间隔 ${task.intervalSeconds ?? 5} 秒。${warning}`,
+      task.status === 'draft' ? '确认启动任务' : '确认继续任务',
+      {
+        confirmButtonText: task.status === 'draft' ? '启动任务' : '继续发送',
+        cancelButtonText: '取消',
+        type: uncertain ? 'warning' : 'info'
+      }
+    )
+  } catch {
+    return
+  }
+
+  busyTaskId.value = task.id
+  try {
+    await $fetch(`/api/mass-tasks/${task.id}/start`, { method: 'POST' })
+    ElMessage.success(task.status === 'draft' ? '任务已加入计划队列' : '任务已恢复发送')
+    await refresh()
+  } catch (error: any) {
+    errorText.value = extractErrorMessage(error, '无法启动任务')
+  } finally {
+    busyTaskId.value = ''
+  }
 }
-async function pauseTask(task: Task) {
-  try { await $fetch(`/api/mass-tasks/${task.id}/pause`, { method: 'POST' }); await refresh() }
-  catch (error: any) { errorText.value = error.data?.statusMessage || error.message || 'Could not pause task.' }
+
+async function pauseTask(task: MassTask) {
+  busyTaskId.value = task.id
+  try {
+    await $fetch(`/api/mass-tasks/${task.id}/pause`, { method: 'POST' })
+    ElMessage.info('任务已暂停，剩余目标已保留')
+    await refresh()
+  } catch (error: any) {
+    errorText.value = extractErrorMessage(error, '无法暂停任务')
+  } finally {
+    busyTaskId.value = ''
+  }
 }
-async function removeTask(task: Task) {
-  if (!window.confirm(`删除任务「${task.title}」？此操作无法撤销。`)) return
-  try { await $fetch(`/api/mass-tasks/${task.id}`, { method: 'DELETE' }); await refresh() }
-  catch (error: any) { errorText.value = error.data?.statusMessage || error.message || 'Could not delete task.' }
+
+async function removeTask(task: MassTask) {
+  try {
+    await ElMessageBox.confirm(
+      `确定删除任务「${task.title}」？删除后发送记录将一并移除，此操作无法撤销。`,
+      '确认删除任务',
+      {
+        confirmButtonText: '确认删除',
+        cancelButtonText: '取消',
+        type: 'warning',
+        confirmButtonClass: 'el-button--danger'
+      }
+    )
+  } catch {
+    return
+  }
+
+  busyTaskId.value = task.id
+  try {
+    await $fetch(`/api/mass-tasks/${task.id}`, { method: 'DELETE' })
+    if (detailTaskId.value === task.id) detailDialogOpen.value = false
+    ElMessage.success('任务已删除')
+    await refresh()
+  } catch (error: any) {
+    errorText.value = extractErrorMessage(error, '无法删除任务')
+  } finally {
+    busyTaskId.value = ''
+  }
 }
-function statusName(status: string) {
-  return ({ draft: '\u8349\u7a3f', scheduled: '\u5f85\u53d1\u9001', running: '\u6267\u884c\u4e2d', paused: '\u5df2\u6682\u505c', completed: '\u5df2\u5b8c\u6210', failed: '\u6709\u5931\u8d25' } as Record<string, string>)[status] || status
-}
-function recipientName(status: string, uncertain = false) {
-  if (uncertain) return '结果待核实'
-  return ({ pending: '\u5f85\u53d1\u9001', running: '\u53d1\u9001\u4e2d', sent: '\u5df2\u53d1\u9001', failed: '\u5931\u8d25' } as Record<string, string>)[status] || status
-}
-function formatDate(value: string) { return new Date(value).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) }
-function counts(task: Task) {
-  return { sent: task.recipients.filter((item) => item.status === 'sent').length, pending: task.recipients.filter((item) => item.status === 'pending').length, running: task.recipients.filter((item) => item.status === 'running').length, failed: task.recipients.filter((item) => item.status === 'failed').length }
-}
-onMounted(() => { monitor.connect(); refresh(); loadContacts(); poller = setInterval(refresh, 2000) })
-onBeforeUnmount(() => { monitor.disconnect(); if (poller) clearInterval(poller) })
+
+watch([query, statusFilter, sortBy], () => {
+  currentPage.value = 1
+})
+
+watch(
+  () => filteredTasks.value.length,
+  (total) => {
+    const maxPage = Math.max(1, Math.ceil(total / pageSize.value))
+    if (currentPage.value > maxPage) currentPage.value = maxPage
+  }
+)
+
+watch(
+  () => monitor.wechat?.session,
+  (session) => {
+    contactGeneration += 1
+    contactDirectory.value = []
+    contactsLoading.value = false
+    contactsError.value = ''
+    if (session) void loadContacts()
+  },
+  { immediate: true }
+)
+
+onMounted(() => {
+  void refresh()
+  poller = setInterval(() => {
+    void refresh()
+  }, 2000)
+})
+
+onBeforeUnmount(() => {
+  if (poller) clearInterval(poller)
+})
 </script>
 
 <template>
-  <div class="app-shell">
-    <aside class="app-sidebar">
-      <div class="app-brand"><span class="brand-mark">W</span><span class="brand-copy"><strong>WeChat</strong><span>本地消息工作台</span></span></div>
-      <div class="nav-section-label">工作区</div>
-      <nav class="app-nav" aria-label="主菜单">
-        <NuxtLink class="nav-item" to="/realtime-messages"><span class="nav-icon">◷</span><span>实时消息</span><span class="nav-arrow">›</span></NuxtLink>
-        <NuxtLink class="nav-item active" to="/mass-assistant" aria-current="page"><span class="nav-icon">⇧</span><span>群发助手</span><span class="nav-arrow">›</span></NuxtLink>
-      </nav>
-      <div class="sidebar-footer">
-        <div class="connection-state" :class="`state-${monitor.status}`"><span class="status-dot" /><span>{{ ({ connected: '监听中', connecting: '连接中', error: '连接异常', idle: '未连接' } as Record<string, string>)[monitor.status] }}</span></div>
-        <div class="local-account"><span class="account-avatar">{{ (monitor.self?.nick_name || '微').slice(0, 1) }}</span><span class="account-copy"><strong>{{ monitor.self?.nick_name || '本地微信' }}</strong><small>桌面客户端</small></span></div>
-      </div>
-    </aside>
+  <div class="mass-page">
+    <PageHeader
+      title="群发助手"
+      description="创建并管理微信定时群发任务，支持按间隔逐位发送与暂停续传"
+    >
+      <template #badge>
+        <span class="header-count-pill tabular-nums">{{ tasks.length }} 个任务</span>
+      </template>
+      <template #actions>
+        <el-button :loading="refreshing" @click="refresh(true)">
+          <AppIcon v-if="!refreshing" name="refresh" :size="15" />
+          <span class="btn-gap">刷新</span>
+        </el-button>
+        <el-button type="primary" @click="openCreate">
+          <AppIcon name="plus" :size="15" />
+          <span class="btn-gap">新建任务</span>
+        </el-button>
+      </template>
+    </PageHeader>
 
-    <main class="main-area task-page">
-      <header class="page-header">
-        <div><div class="eyebrow">CAMPAIGN MANAGEMENT</div><h1>群发助手</h1></div>
-        <button class="primary-button" @click="openCreate"><span aria-hidden="true">+</span> 新建任务</button>
-      </header>
+    <div class="mass-content">
+      <!-- Filter & Search Bar -->
+      <section class="toolbar-bar" aria-label="筛选与搜索">
+        <div class="status-filter-tabs" role="tablist" aria-label="按任务状态筛选">
+          <button
+            v-for="tab in filterTabs"
+            :key="tab.value"
+            type="button"
+            role="tab"
+            class="status-tab"
+            :class="{ 'is-active': statusFilter === tab.value }"
+            :aria-selected="statusFilter === tab.value"
+            @click="statusFilter = tab.value"
+          >
+            <span>{{ tab.label }}</span>
+            <span class="status-tab-count tabular-nums">{{ tab.count }}</span>
+          </button>
+        </div>
 
-      <section class="task-toolbar">
-        <div class="task-summary"><strong>{{ tasks.length }}</strong><span>个任务</span></div>
-        <label class="task-search"><span aria-hidden="true">⌕</span><input v-model="query" placeholder="搜索任务名称或内容" /></label>
+        <div class="toolbar-controls">
+          <el-input
+            v-model="query"
+            placeholder="搜索任务名称或内容"
+            clearable
+            class="search-input"
+            aria-label="搜索任务"
+          >
+            <template #prefix>
+              <AppIcon name="search" :size="15" />
+            </template>
+          </el-input>
+
+          <el-select v-model="sortBy" class="sort-select" aria-label="排序方式">
+            <el-option value="created_desc" label="按创建时间" />
+            <el-option value="scheduled_desc" label="按计划时间" />
+            <el-option value="updated_desc" label="按最近更新" />
+          </el-select>
+        </div>
       </section>
 
-      <div v-if="errorText" class="task-alert" role="alert">{{ errorText }}</div>
-      <div v-if="loading" class="task-empty">正在加载任务...</div>
-      <div v-else-if="!visibleTasks.length" class="task-empty">
-        <strong>{{ query ? '没有匹配的任务' : '还没有群发任务' }}</strong>
-        <span>{{ query ? '调整搜索内容后重试。' : '创建草稿，选择联系人并设置发送时间。' }}</span>
-        <button v-if="!query" class="secondary-button" @click="openCreate">新建任务</button>
-      </div>
+      <el-alert
+        v-if="errorText"
+        :title="errorText"
+        type="error"
+        show-icon
+        closable
+        @close="errorText = ''"
+      />
 
-      <section v-else class="task-list" aria-label="群发任务列表">
-        <article v-for="task in visibleTasks" :key="task.id" class="task-record">
-          <div class="task-row">
-            <div class="task-main-copy"><strong>{{ task.title }}</strong><span>{{ task.content }}</span></div>
-            <div class="task-target-count"><strong>{{ task.recipients.length }}</strong><small>目标联系人</small></div>
-            <div class="task-progress"><div class="progress-label"><span>{{ counts(task).sent }} 已执行</span><span>{{ counts(task).pending }} 待执行<span v-if="counts(task).running"> · {{ counts(task).running }} 发送中</span><span v-if="counts(task).failed"> · {{ counts(task).failed }} 失败</span><span v-if="task.recipients.some((recipient) => recipient.uncertain)"> · {{ task.recipients.filter((recipient) => recipient.uncertain).length }} 待核实</span></span></div><div class="progress-track"><span :style="{ width: `${task.recipients.length ? counts(task).sent / task.recipients.length * 100 : 0}%` }" /></div></div>
-            <div class="task-time"><time>{{ formatDate(task.scheduledAt) }}</time><div>发送间隔 {{ task.intervalSeconds ?? 5 }} 秒</div></div>
-            <span class="task-status" :class="`task-status-${task.status}`">{{ statusName(task.status) }}</span>
-            <div class="task-actions">
-              <button v-if="task.status === 'draft' || task.status === 'paused' || task.status === 'failed'" class="text-action action-green" @click="startTask(task)">{{ task.status === 'draft' ? '启动' : '继续' }}</button>
-              <button v-if="task.status === 'scheduled' || task.status === 'running'" class="text-action" @click="pauseTask(task)">暂停</button>
-              <button class="text-action action-detail" @click="openTaskDetails(task)">查看详情</button>
-              <button v-if="task.status !== 'running'" class="text-action" @click="openEdit(task)">编辑</button>
-              <button v-if="task.status !== 'running'" class="text-action action-danger" @click="removeTask(task)">删除</button>
+      <!-- Loading State -->
+      <section v-if="loading" class="surface-box skeleton-box">
+        <el-skeleton :rows="6" animated />
+      </section>
+
+      <!-- Empty State -->
+      <section v-else-if="!filteredTasks.length" class="surface-box">
+        <EmptyState
+          icon="send"
+          :title="hasActiveFilter ? '没有匹配的群发任务' : '还没有群发任务'"
+          :description="
+            hasActiveFilter
+              ? '当前筛选条件下没有结果，可以清空搜索词或切回全部状态。'
+              : '创建任务后会先保存为草稿，核对目标和内容后再手动启动发送。'
+          "
+        >
+          <template #action>
+            <el-button v-if="hasActiveFilter" @click="resetFilters">重置筛选</el-button>
+            <el-button v-else type="primary" @click="openCreate">
+              <AppIcon name="plus" :size="15" />
+              <span class="btn-gap">新建任务</span>
+            </el-button>
+          </template>
+        </EmptyState>
+      </section>
+
+      <!-- Data Area: Desktop Table + Mobile Cards -->
+      <section v-else class="surface-box data-surface">
+        <!-- Desktop Table -->
+        <div class="desktop-table-wrap">
+          <el-table :data="pagedTasks" row-key="id" class="tasks-table">
+            <el-table-column label="任务内容" min-width="260">
+              <template #default="{ row }">
+                <div class="task-info-cell">
+                  <button
+                    type="button"
+                    class="task-title-link"
+                    @click="openTaskDetails(row as MassTask)"
+                  >
+                    {{ row.title }}
+                  </button>
+                  <p class="task-preview">{{ row.content }}</p>
+                </div>
+              </template>
+            </el-table-column>
+
+            <el-table-column label="发送进度" min-width="210">
+              <template #default="{ row }">
+                <div class="progress-cell">
+                  <div class="progress-bar-row">
+                    <el-progress
+                      :percentage="progressPercent(row as MassTask)"
+                      :stroke-width="6"
+                      :show-text="false"
+                      :status="
+                        getTaskCounts(row as MassTask).failed > 0 && row.status === 'failed'
+                          ? 'exception'
+                          : progressPercent(row as MassTask) === 100
+                            ? 'success'
+                            : undefined
+                      "
+                      class="progress-bar"
+                    />
+                    <span class="progress-percent tabular-nums">{{ progressPercent(row as MassTask) }}%</span>
+                  </div>
+                  <div class="progress-meta tabular-nums">
+                    <span>{{ getTaskCounts(row as MassTask).sent }} / {{ row.recipients.length }} 位</span>
+                    <span v-if="getTaskCounts(row as MassTask).failed > 0" class="meta-danger">
+                      · {{ getTaskCounts(row as MassTask).failed }} 失败
+                    </span>
+                    <span v-if="getTaskCounts(row as MassTask).uncertain > 0" class="meta-warning">
+                      · {{ getTaskCounts(row as MassTask).uncertain }} 待核实
+                    </span>
+                  </div>
+                </div>
+              </template>
+            </el-table-column>
+
+            <el-table-column label="计划时间" min-width="168">
+              <template #default="{ row }">
+                <div class="schedule-cell tabular-nums">
+                  <span class="schedule-date">{{ formatDateTime(row.scheduledAt) }}</span>
+                  <span class="schedule-interval">间隔 {{ row.intervalSeconds ?? 5 }} 秒 / 位</span>
+                </div>
+              </template>
+            </el-table-column>
+
+            <el-table-column label="状态" width="114">
+              <template #default="{ row }">
+                <StatusBadge
+                  :tone="taskStatusTone(row.status)"
+                  :label="taskStatusLabel(row.status)"
+                  :pulse="row.status === 'running'"
+                  size="sm"
+                />
+              </template>
+            </el-table-column>
+
+            <el-table-column label="操作" width="240" fixed="right">
+              <template #default="{ row }">
+                <div class="row-actions">
+                  <el-tooltip
+                    v-if="canStartTask(row as MassTask)"
+                    :disabled="wechatLoggedIn"
+                    content="请先在本机登录微信客户端"
+                    placement="top"
+                  >
+                    <span>
+                      <el-button
+                        link
+                        type="primary"
+                        :disabled="!wechatLoggedIn || busyTaskId === row.id"
+                        @click="startTask(row as MassTask)"
+                      >
+                        {{ row.status === 'draft' ? '启动' : '继续' }}
+                      </el-button>
+                    </span>
+                  </el-tooltip>
+
+                  <el-button
+                    v-if="canPauseTask(row as MassTask)"
+                    link
+                    type="warning"
+                    :disabled="busyTaskId === row.id"
+                    @click="pauseTask(row as MassTask)"
+                  >
+                    暂停
+                  </el-button>
+
+                  <el-button link @click="openTaskDetails(row as MassTask)">详情</el-button>
+
+                  <el-button
+                    v-if="row.status !== 'running'"
+                    link
+                    @click="openEdit(row as MassTask)"
+                  >
+                    编辑
+                  </el-button>
+
+                  <el-button
+                    v-if="row.status !== 'running'"
+                    link
+                    type="danger"
+                    :disabled="busyTaskId === row.id"
+                    @click="removeTask(row as MassTask)"
+                  >
+                    删除
+                  </el-button>
+                </div>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+
+        <!-- Mobile Card List -->
+        <div class="mobile-cards-wrap">
+          <article v-for="task in pagedTasks" :key="task.id" class="mobile-task-card">
+            <div class="mobile-card-head">
+              <button type="button" class="task-title-link" @click="openTaskDetails(task)">
+                {{ task.title }}
+              </button>
+              <StatusBadge
+                :tone="taskStatusTone(task.status)"
+                :label="taskStatusLabel(task.status)"
+                :pulse="task.status === 'running'"
+                size="sm"
+              />
             </div>
-          </div>
-        </article>
-      </section>
-    </main>
 
-    <div v-if="detailTask" class="modal-backdrop" @click.self="detailTaskId = ''" @keydown.esc="detailTaskId = ''">
-      <section class="task-modal detail-modal" role="dialog" aria-modal="true" :aria-label="detailTask.title">
-        <header class="modal-header"><div><div class="eyebrow">TASK DETAILS</div><h2>{{ detailTask.title }}</h2></div><button class="icon-close" aria-label="&#20851;&#38381;" @click="detailTaskId = ''">&#215;</button></header>
-        <div class="task-detail-body">
-          <section class="task-detail-summary">
-            <div class="task-detail-content"><strong>&#21457;&#36865;&#20869;&#23481;</strong><p>{{ detailTask.content }}</p></div>
-            <dl class="task-detail-meta">
-              <div><dt>&#20219;&#21153;&#29366;&#24577;</dt><dd><span class="task-status" :class="'task-status-' + detailTask.status">{{ statusName(detailTask.status) }}</span></dd></div>
-              <div><dt>&#35745;&#21010;&#21457;&#36865;</dt><dd>{{ formatDate(detailTask.scheduledAt) }}</dd></div>
-              <div><dt>&#21457;&#36865;&#38388;&#38548;</dt><dd>{{ detailTask.intervalSeconds ?? 5 }} &#31186;</dd></div>
-              <div><dt>&#21019;&#24314;&#26102;&#38388;</dt><dd>{{ formatDate(detailTask.createdAt) }}</dd></div>
-              <div><dt>&#26368;&#36817;&#26356;&#26032;</dt><dd>{{ formatDate(detailTask.updatedAt) }}</dd></div>
-            </dl>
-          </section>
-          <section class="recipient-section">
-            <div class="recipient-heading"><strong>&#30446;&#26631;&#29992;&#25143;&#21457;&#36865;&#29366;&#24577;</strong><span>{{ counts(detailTask).sent }} &#24050;&#21457;&#36865; / &#20849; {{ detailTask.recipients.length }} &#20301;</span></div>
-            <div class="recipient-table">
-              <div v-for="recipient in detailTask.recipients" :key="recipient.username" class="recipient-row">
-                <span class="recipient-person"><strong>{{ recipient.name }}</strong><small>{{ recipient.username }}</small></span>
-                <span class="recipient-state" :class="recipient.uncertain ? 'recipient-uncertain' : 'recipient-' + recipient.status">{{ recipientName(recipient.status, recipient.uncertain) }}</span>
-                <span class="recipient-note">{{ recipient.status === 'failed' && recipient.error ? recipient.error : (recipient.updatedAt ? formatDate(recipient.updatedAt) : '&#8212;') }}<small v-if="recipient.status === 'failed' && recipient.error && recipient.updatedAt">{{ formatDate(recipient.updatedAt) }}</small></span>
+            <p class="mobile-card-preview">{{ task.content }}</p>
+
+            <div class="mobile-card-progress">
+              <div class="progress-bar-row">
+                <el-progress
+                  :percentage="progressPercent(task)"
+                  :stroke-width="6"
+                  :show-text="false"
+                  :status="
+                    getTaskCounts(task).failed > 0 && task.status === 'failed'
+                      ? 'exception'
+                      : progressPercent(task) === 100
+                        ? 'success'
+                        : undefined
+                  "
+                  class="progress-bar"
+                />
+                <span class="progress-percent tabular-nums">{{ progressPercent(task) }}%</span>
+              </div>
+              <div class="progress-meta tabular-nums">
+                <span>{{ getTaskCounts(task).sent }} / {{ task.recipients.length }} 位</span>
+                <span v-if="getTaskCounts(task).failed > 0" class="meta-danger">
+                  · {{ getTaskCounts(task).failed }} 失败
+                </span>
+                <span v-if="getTaskCounts(task).uncertain > 0" class="meta-warning">
+                  · {{ getTaskCounts(task).uncertain }} 待核实
+                </span>
               </div>
             </div>
-          </section>
-          <p v-if="detailTask.error" class="task-error-detail">{{ detailTask.error }}</p>
+
+            <div class="mobile-card-meta tabular-nums">
+              <span>计划：{{ formatDateTime(task.scheduledAt) }}</span>
+              <span>间隔：{{ task.intervalSeconds ?? 5 }} 秒</span>
+            </div>
+
+            <div class="mobile-card-actions">
+              <el-button
+                v-if="canStartTask(task)"
+                size="small"
+                type="primary"
+                plain
+                :disabled="!wechatLoggedIn || busyTaskId === task.id"
+                @click="startTask(task)"
+              >
+                {{ task.status === 'draft' ? '启动' : '继续' }}
+              </el-button>
+              <el-button
+                v-if="canPauseTask(task)"
+                size="small"
+                type="warning"
+                plain
+                :disabled="busyTaskId === task.id"
+                @click="pauseTask(task)"
+              >
+                暂停
+              </el-button>
+              <el-button size="small" @click="openTaskDetails(task)">详情</el-button>
+              <el-button v-if="task.status !== 'running'" size="small" @click="openEdit(task)">编辑</el-button>
+              <el-button
+                v-if="task.status !== 'running'"
+                size="small"
+                type="danger"
+                plain
+                :disabled="busyTaskId === task.id"
+                @click="removeTask(task)"
+              >
+                删除
+              </el-button>
+            </div>
+          </article>
+        </div>
+
+        <!-- Pagination Footer -->
+        <div v-if="filteredTasks.length > pageSize" class="table-footer">
+          <span class="table-footer-summary tabular-nums">
+            共 {{ filteredTasks.length }} 个任务
+          </span>
+          <el-pagination
+            v-model:current-page="currentPage"
+            v-model:page-size="pageSize"
+            :page-sizes="[10, 20, 50]"
+            :total="filteredTasks.length"
+            layout="sizes, prev, pager, next"
+            size="small"
+            background
+          />
         </div>
       </section>
     </div>
 
-    <div v-if="modalOpen" class="modal-backdrop" @click.self="modalOpen = false">
-      <section class="task-modal" role="dialog" aria-modal="true" :aria-label="editingId ? '编辑群发任务' : '新建群发任务'">
-        <header class="modal-header"><div><div class="eyebrow">TASK DETAILS</div><h2>{{ editingId ? '编辑任务' : '新建群发任务' }}</h2></div><button class="icon-close" aria-label="关闭" @click="modalOpen = false">×</button></header>
-        <form class="task-form" @submit.prevent="saveTask">
-          <label class="field-label">任务名称<input v-model="form.title" maxlength="80" required placeholder="例如：周末活动通知" /></label>
-          <label class="field-label">群发内容<textarea v-model="form.content" maxlength="4000" required rows="5" placeholder="输入要发送的文本内容" /><small>{{ form.content.length }} / 4000 · 可使用 &#123;&#123;昵称&#125;&#125; 插入联系人名称</small></label>
-          <label class="field-label">发送时间<input v-model="form.scheduledAt" type="datetime-local" required /></label>
-          <label class="field-label">发送间隔（秒）
-            <input v-model.number="form.intervalSeconds" type="number" min="1" max="3600" step="1" required />
-            <small>每位联系人执行结束后等待此时长，再发送下一位；支持 1–3600 秒，默认 5 秒。</small>
-          </label>
-          <div class="field-label contact-field">
-            <div class="contact-field-heading"><span>选择联系人</span><strong>{{ selectedUsernames.length }} 位已选</strong></div>
-            <label class="task-search"><span aria-hidden="true">⌕</span><input v-model="contactQuery" placeholder="搜索昵称或微信号" /></label>
-            <div class="contact-selection-actions">
-              <label class="contact-select-all">
-                <input type="checkbox" :checked="allVisibleSelected" :indeterminate="selectedVisibleCount > 0 && !allVisibleSelected" :disabled="contactsLoading || !visibleContacts.length" @change="toggleAllVisible" />
-                <span>{{ contactQuery.trim() ? '全选搜索结果' : '全选联系人' }}（{{ visibleContacts.length }}）</span>
-              </label>
-              <button type="button" class="text-action" :disabled="!selectedUsernames.length" @click="selectedUsernames = []">清空选择</button>
-            </div>
-            <div class="task-contact-list">
-              <label v-for="contact in visibleContacts" :key="contact.username" class="task-contact-option">
-                <input type="checkbox" :checked="selectedUsernames.includes(contact.username)" @change="toggleContact(contact.username)" />
-                <span class="avatar task-avatar">{{ (contact.name || '?').slice(0, 1) }}</span>
-                <span class="task-contact-copy"><strong>{{ contact.name }}</strong><small>{{ contact.username }}</small></span>
-              </label>
-              <div v-if="!visibleContacts.length" class="task-contact-empty">{{ contactsLoading ? '正在读取微信通讯录...' : (contactDirectory.length ? '没有匹配联系人' : '通讯录为空或读取失败，请检查本机微信连接') }}</div>
-            </div>
-          </div>
-          <div class="form-footer"><span class="form-hint">保存后为草稿，不会自动发送；启动任务后按设定时间执行。</span><button type="button" class="secondary-button" @click="modalOpen = false">取消</button><button type="submit" class="primary-button" :disabled="saving || !selectedUsernames.length">{{ saving ? '保存中...' : '保存为草稿' }}</button></div>
-        </form>
-      </section>
-    </div>
+    <TaskDetailDialog
+      v-model="detailDialogOpen"
+      :task="detailTask"
+      :can-start="wechatLoggedIn"
+      @start="startTask"
+      @pause="pauseTask"
+      @edit="openEdit"
+    />
+
+    <TaskFormDialog
+      v-model="formDialogOpen"
+      :editing-task="editingTask"
+      :contacts="contactDirectory"
+      :contacts-loading="contactsLoading"
+      :contacts-error="contactsError"
+      :wechat-logged-in="wechatLoggedIn"
+      @saved="refresh()"
+      @reload-contacts="loadContacts()"
+    />
   </div>
 </template>
+
+<style scoped>
+.mass-page {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.header-count-pill {
+  height: 24px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-muted);
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.btn-gap {
+  margin-left: 6px;
+}
+
+.mass-content {
+  width: 100%;
+  max-width: var(--content-max-width);
+  margin: 0 auto;
+  padding: var(--space-5) var(--space-6) var(--space-8);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+/* Filter Toolbar */
+.toolbar-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.status-filter-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--color-bg-muted);
+  border: 1px solid var(--color-border-subtle);
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.status-tab {
+  height: 30px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard);
+}
+
+.status-tab:hover {
+  color: var(--color-text-primary);
+}
+
+.status-tab.is-active {
+  background: var(--color-bg-surface);
+  color: var(--color-text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.status-tab-count {
+  font-size: 11px;
+  color: var(--color-text-tertiary);
+}
+
+.status-tab.is-active .status-tab-count {
+  color: var(--color-primary);
+}
+
+.toolbar-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.search-input {
+  width: 248px;
+}
+
+.sort-select {
+  width: 136px;
+}
+
+/* Main Content Surface */
+.surface-box {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  box-shadow: var(--shadow-xs);
+}
+
+.skeleton-box {
+  padding: var(--space-6);
+}
+
+/* Table Cells */
+.task-info-cell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.task-title-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--color-text-primary);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  transition: color var(--duration-fast) var(--ease-standard);
+}
+
+.task-title-link:hover {
+  color: var(--color-primary);
+}
+
+.task-preview {
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.progress-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.progress-bar-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.progress-bar {
+  flex: 1;
+}
+
+.progress-percent {
+  width: 36px;
+  text-align: right;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.progress-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+}
+
+.meta-danger {
+  color: var(--color-danger);
+  font-weight: 500;
+}
+
+.meta-warning {
+  color: var(--color-warning);
+  font-weight: 500;
+}
+
+.schedule-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.schedule-date {
+  font-size: var(--text-sm);
+  color: var(--color-text-primary);
+}
+
+.schedule-interval {
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+}
+
+.row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.row-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+/* Mobile Card View (hidden on desktop) */
+.mobile-cards-wrap {
+  display: none;
+}
+
+.mobile-task-card {
+  padding: var(--space-4);
+  border-bottom: 1px solid var(--color-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.mobile-task-card:last-child {
+  border-bottom: 0;
+}
+
+.mobile-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.mobile-card-preview {
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+  line-height: var(--leading-normal);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.mobile-card-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mobile-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+}
+
+.mobile-card-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border-subtle);
+}
+
+.mobile-card-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
+}
+
+/* Pagination Footer */
+.table-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid var(--color-border-subtle);
+  background: var(--color-bg-subtle);
+}
+
+.table-footer-summary {
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+}
+
+@media (max-width: 760px) {
+  .mass-content {
+    padding: var(--space-4);
+  }
+
+  .toolbar-controls {
+    width: 100%;
+  }
+
+  .search-input {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+  }
+
+  .sort-select {
+    width: 124px;
+  }
+
+  .desktop-table-wrap {
+    display: none;
+  }
+
+  .mobile-cards-wrap {
+    display: flex;
+    flex-direction: column;
+  }
+}
+</style>

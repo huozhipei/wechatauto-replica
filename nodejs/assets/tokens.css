@@ -1,0 +1,148 @@
+/* ==========================================================================
+   Design System Tokens — WeChat Local Monitor Workbench
+   ========================================================================== */
+
+:root {
+  /* Brand & Accent */
+  --color-primary: #1f7a53;
+  --color-primary-hover: #186443;
+  --color-primary-active: #135036;
+  --color-primary-soft: #ecf6f1;
+  --color-primary-soft-hover: #dff0e7;
+  --color-primary-border: #bfe0cf;
+  --color-primary-ring: rgba(31, 122, 83, 0.18);
+
+  /* Neutral Surfaces */
+  --color-bg-canvas: #f5f7f6;
+  --color-bg-surface: #ffffff;
+  --color-bg-subtle: #f8faf9;
+  --color-bg-muted: #f0f3f1;
+  --color-bg-hover: #eef3f0;
+  --color-bg-sidebar: #fbfcfb;
+
+  /* Text Hierarchy (WCAG AA compliant) */
+  --color-text-primary: #18221c;
+  --color-text-secondary: #48564e;
+  --color-text-tertiary: #67756d;
+  --color-text-disabled: #9ba6a0;
+  --color-text-inverse: #ffffff;
+
+  /* Borders & Dividers */
+  --color-border: #e3e8e5;
+  --color-border-subtle: #edf1ef;
+  --color-border-strong: #cdd6d0;
+
+  /* Semantic Status Colors */
+  --color-success: #1f7a53;
+  --color-success-bg: #ecf6f1;
+  --color-success-border: #bfe0cf;
+
+  --color-warning: #b4690e;
+  --color-warning-dot: #d98218;
+  --color-warning-bg: #fef6ea;
+  --color-warning-border: #f3d7ad;
+
+  --color-danger: #c43c35;
+  --color-danger-bg: #fdf1f0;
+  --color-danger-border: #f2c4c1;
+
+  --color-info: #2e6796;
+  --color-info-bg: #eef5fb;
+  --color-info-border: #c5dcf0;
+
+  --color-neutral: #5a6760;
+  --color-neutral-bg: #f1f4f2;
+  --color-neutral-border: #dce2de;
+
+  /* Typography */
+  --font-sans: 'Inter', 'PingFang SC', 'Microsoft YaHei UI', 'Hiragino Sans GB', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+
+  --leading-tight: 1.3;
+  --leading-normal: 1.5;
+  --leading-relaxed: 1.65;
+
+  /* Spacing Scale (4px grid) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Radii */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-full: 9999px;
+
+  /* Elevation (restrained) */
+  --shadow-xs: 0 1px 2px rgba(24, 34, 28, 0.04);
+  --shadow-sm: 0 2px 6px rgba(24, 34, 28, 0.06);
+  --shadow-md: 0 8px 24px rgba(24, 34, 28, 0.1);
+  --shadow-focus: 0 0 0 3px var(--color-primary-ring);
+
+  /* Motion */
+  --duration-fast: 120ms;
+  --duration-base: 180ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+
+  /* Layout Dimensions */
+  --sidebar-width: 232px;
+  --topbar-height: 56px;
+  --content-max-width: 1360px;
+
+  /* Element Plus Theme Token Alignment */
+  --el-font-family: var(--font-sans);
+  --el-font-size-base: var(--text-base);
+  --el-font-size-small: var(--text-sm);
+  --el-font-size-extra-small: var(--text-xs);
+
+  --el-color-primary: var(--color-primary);
+  --el-color-primary-light-3: #4f9d7a;
+  --el-color-primary-light-5: #84bc9f;
+  --el-color-primary-light-7: #b7dac8;
+  --el-color-primary-light-8: #d2e9dc;
+  --el-color-primary-light-9: var(--color-primary-soft);
+  --el-color-primary-dark-2: var(--color-primary-hover);
+
+  --el-color-success: var(--color-success);
+  --el-color-success-light-9: var(--color-success-bg);
+  --el-color-warning: var(--color-warning);
+  --el-color-warning-light-9: var(--color-warning-bg);
+  --el-color-danger: var(--color-danger);
+  --el-color-danger-light-9: var(--color-danger-bg);
+  --el-color-info: var(--color-neutral);
+  --el-color-info-light-9: var(--color-neutral-bg);
+
+  --el-text-color-primary: var(--color-text-primary);
+  --el-text-color-regular: var(--color-text-secondary);
+  --el-text-color-secondary: var(--color-text-tertiary);
+  --el-text-color-placeholder: var(--color-text-disabled);
+
+  --el-bg-color: var(--color-bg-surface);
+  --el-bg-color-page: var(--color-bg-canvas);
+  --el-fill-color-light: var(--color-bg-subtle);
+  --el-fill-color-lighter: var(--color-bg-subtle);
+  --el-fill-color-blank: var(--color-bg-surface);
+
+  --el-border-color: var(--color-border);
+  --el-border-color-light: var(--color-border-subtle);
+  --el-border-color-lighter: var(--color-border-subtle);
+  --el-border-color-hover: var(--color-border-strong);
+
+  --el-border-radius-base: var(--radius-sm);
+  --el-border-radius-small: var(--radius-xs);
+  --el-box-shadow-light: var(--shadow-sm);
+  --el-box-shadow: var(--shadow-md);
+}
